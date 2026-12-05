@@ -8,6 +8,9 @@ import os
 import re
 import signal
 import socket
+import shutil
+import statistics
+from collections import deque
 import sys
 import tempfile
 import time
@@ -104,8 +107,7 @@ def parse_vmstat(text: Optional[str]) -> Dict[str, int]:
         parts = line.split()
         if len(parts) == 2:
             values[parts[0]] = integer(parts[1])
-    return {"pswpin": values.get("pswpin", 0), "pswpout": values.get("pswpout", 0),
-            "pgfault": values.get("pgfault", 0), "pgmajfault": values.get("pgmajfault", 0)}
+    return values
 
 
 def parse_cpu(text: Optional[str]) -> Dict[str, Dict[str, int]]:
@@ -125,7 +127,8 @@ def parse_cpu(text: Optional[str]) -> Dict[str, Dict[str, int]]:
         total = sum(values) - guest
         result[parts[0]] = {"idle": idle, "total": total,
                             "iowait": values[4] if len(values) > 4 else 0,
-                            "steal": values[7] if len(values) > 7 else 0}
+                            "steal": values[7] if len(values) > 7 else 0,
+                             **dict(zip(("user", "nice", "system", "idle_raw", "iowait", "irq", "softirq", "steal"), values[:8]))}
     return result
 
 
@@ -165,6 +168,8 @@ def parse_diskstats(text: Optional[str], config: Config) -> Dict[str, Dict[str, 
             "write_ios": values[4], "write_sectors": values[6],
             "io_ms": values[9] if len(values) > 9 else 0,
             "weighted_io_ms": values[10] if len(values) > 10 else 0,
+            "read_ms": values[3], "write_ms": values[7], "inflight": values[8],
+            "identity": (integer(parts[0]), integer(parts[1])),
         }
     return disks
 
@@ -204,26 +209,9 @@ def parse_pressure(text: Optional[str]) -> Dict[str, Dict[str, float]]:
         for part in parts[1:]:
             if "=" in part:
                 key, value = part.split("=", 1)
-                metrics[key] = number(value)
+                metrics[key] = integer(value) if key == "total" else number(value)
         result[parts[0]] = metrics
     return result
-
-
-def snapshot(config: Config) -> Dict[str, Any]:
-    root = config.proc_root
-    return {
-        "timestamp": time.time(),
-        "monotonic": time.monotonic(),
-        "host": socket.gethostname(),
-        "load": parse_load(read_text(root / "loadavg")),
-        "memory": parse_meminfo(read_text(root / "meminfo")),
-        "vmstat": parse_vmstat(read_text(root / "vmstat")),
-        "cpu": parse_cpu(read_text(root / "stat")),
-        "disks": parse_diskstats(read_text(root / "diskstats"), config),
-        "interfaces": parse_netdev(read_text(root / "net" / "dev"), config.include_loopback),
-        "pressure": {kind: parse_pressure(read_text(root / "pressure" / kind))
-                     for kind in ("cpu", "memory", "io")},
-    }
 
 
 def device_rates(current: Dict[str, Dict[str, int]], previous: Dict[str, Dict[str, int]],
@@ -231,6 +219,8 @@ def device_rates(current: Dict[str, Dict[str, int]], previous: Dict[str, Dict[st
     result = {}
     for name, counters in current.items():
         old = previous.get(name, {})
+        if counters.get("identity") != old.get("identity"):
+            old = {}
         result[name] = {key + "_rate": counter_rate(value, old.get(key, value), elapsed)
                         for key, value in counters.items() if key in keys}
     return result
@@ -240,7 +230,7 @@ def total_rates(items: Dict[str, Dict[str, float]], key: str) -> float:
     return sum(entry.get(key + "_rate", 0.0) for entry in items.values())
 
 
-def build_report(current: Dict[str, Any], previous: Optional[Dict[str, Any]],
+def original_report(current: Dict[str, Any], previous: Optional[Dict[str, Any]],
                  warning: float = 80.0, critical: float = 95.0) -> Dict[str, Any]:
     elapsed = max(0.0, current["monotonic"] - previous["monotonic"]) if previous else 0.0
     cpu = current["cpu"]
@@ -254,18 +244,22 @@ def build_report(current: Dict[str, Any], previous: Optional[Dict[str, Any]],
     previous_disks = previous["disks"] if previous else {}
     previous_net = previous["interfaces"] if previous else {}
     disks = device_rates(current["disks"], previous_disks, elapsed,
-                         ("read_ios", "write_ios", "read_sectors", "write_sectors", "io_ms"))
+                         ("read_ios", "write_ios", "read_sectors", "write_sectors", "io_ms", "weighted_io_ms", "read_ms", "write_ms"))
     for item in disks.values():
         item["read_Bps"] = item.pop("read_sectors_rate", 0.0) * 512
         item["write_Bps"] = item.pop("write_sectors_rate", 0.0) * 512
         item["busy_pct"] = min(100.0, item.pop("io_ms_rate", 0.0) / 10.0)
+        item["queue_depth"] = item.pop("weighted_io_ms_rate", 0.0) / 1000
+        for direction in ("read", "write"):
+            ops = item[direction + "_ios_rate"]
+            item[direction + "_await_ms"] = item.pop(direction + "_ms_rate") / ops if ops else None
     interfaces = device_rates(current["interfaces"], previous_net, elapsed,
                               ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets",
                                "rx_errors", "tx_errors", "rx_dropped", "tx_dropped"))
     vm = current["vmstat"]
     old_vm = previous["vmstat"] if previous else vm
-    swapin_rate = counter_rate(vm["pswpin"], old_vm["pswpin"], elapsed)
-    swapout_rate = counter_rate(vm["pswpout"], old_vm["pswpout"], elapsed)
+    swapin_rate = counter_rate(vm.get("pswpin", 0), old_vm.get("pswpin", vm.get("pswpin", 0)), elapsed)
+    swapout_rate = counter_rate(vm.get("pswpout", 0), old_vm.get("pswpout", vm.get("pswpout", 0)), elapsed)
     pressure = current["pressure"]
     cpu_psi = pressure.get("cpu", {}).get("some", {}).get("avg10", 0.0)
     memory_psi = pressure.get("memory", {}).get("some", {}).get("avg10", 0.0)
@@ -370,6 +364,141 @@ def write_jsonl(path: str, report: Dict[str, Any]) -> None:
         handle.write(json.dumps(report, ensure_ascii=False, allow_nan=False) + "\n")
 
 
+def snapshot(config: Config) -> Dict[str, Any]:
+    root = config.proc_root
+    paths = {"cpu": "stat", "memory": "meminfo", "load": "loadavg", "vmstat": "vmstat",
+             "disks": "diskstats", "interfaces": "net/dev"}
+    raw = {key: read_text(root / path) for key, path in paths.items()}
+    pressure = {kind: parse_pressure(read_text(root / "pressure" / kind))
+                for kind in ("cpu", "memory", "io")}
+    cpu = parse_cpu(raw["cpu"])
+    memory = parse_meminfo(raw["memory"])
+    available = {key: bool(value and value.strip()) for key, value in raw.items()}
+    available["cpu"] = "cpu" in cpu
+    available["memory"] = memory["mem_total"] > 0
+    available.update({"psi_" + key: bool(value) for key, value in pressure.items()})
+    interfaces = parse_netdev(raw["interfaces"], config.include_loopback)
+    for name, item in interfaces.items():
+        item["identity"] = read_text(config.sys_root / "class/net" / name / "ifindex")
+    scheduling = {}
+    for line in (raw["cpu"] or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in ("ctxt", "intr", "processes", "procs_running", "procs_blocked"):
+            scheduling[parts[0]] = integer(parts[1])
+    thermal = {}
+    for path in sorted((config.sys_root / "class/thermal").glob("thermal_zone*")):
+        value = read_text(path / "temp")
+        if value is not None:
+            thermal[path.name] = {"type": (read_text(path / "type") or "unknown").strip(),
+                                  "celsius": number(value) / 1000}
+    for path in sorted((config.sys_root / "class/hwmon").glob("hwmon*/temp*_input")):
+        value = read_text(path)
+        if value is not None:
+            thermal[str(path.relative_to(config.sys_root))] = {"type": (read_text(path.parent / "name") or "unknown").strip(), "celsius": number(value) / 1000}
+    return {"timestamp": time.time(), "monotonic": time.monotonic(), "host": socket.gethostname(),
+            "boot_id": read_text(root / "sys/kernel/random/boot_id"), "available": available,
+            "cpu": cpu, "memory": memory, "load": parse_load(raw["load"]),
+            "vmstat": parse_vmstat(raw["vmstat"]), "disks": parse_diskstats(raw["disks"], config),
+            "interfaces": interfaces, "pressure": pressure, "scheduling": scheduling, "thermal": thermal}
+
+
+def measured_rate(current, previous, key, elapsed):
+    if elapsed <= 0 or key not in current or key not in previous or current[key] < previous[key]:
+        return None
+    return (current[key] - previous[key]) / elapsed
+
+
+def build_report(current, previous, warning=80.0, critical=95.0, psi_warning=10.0, psi_critical=30.0):
+    if previous and current.get("boot_id") != previous.get("boot_id"):
+        previous = None
+    report = original_report(current, previous, warning, critical)
+    elapsed = report["elapsed_s"]
+    available = current["available"]
+    old = previous or {}
+    report["available"] = available
+    report["missing"] = [key for key, value in available.items() if not value]
+    report["thermal"] = current["thermal"]
+    report["counter_resets"] = []
+    for group in ("disks", "interfaces"):
+        for name, counters in current[group].items():
+            prior = old.get(group, {}).get(name, {})
+            if prior and (counters.get("identity") != prior.get("identity") or any(
+                isinstance(value, int) and key != "inflight" and isinstance(prior.get(key), int) and value < prior[key]
+                for key, value in counters.items())):
+                report["counter_resets"].append(group + ":" + name)
+    cpu = current["cpu"].get("cpu", {})
+    prior = old.get("cpu", {}).get("cpu", {})
+    total = measured_rate(cpu, prior, "total", elapsed)
+    breakdown = {}
+    for key in ("user", "nice", "system", "idle_raw", "iowait", "irq", "softirq", "steal"):
+        rate = measured_rate(cpu, prior, key, elapsed)
+        breakdown[key] = 100 * rate / total if rate is not None and total else None
+    if total is None or total <= 0:
+        report["cpu_usage"] = None
+    report["cpu_breakdown"] = breakdown
+    execution = [breakdown[key] for key in ("user", "nice", "system", "irq", "softirq")]
+    report["cpu_execution_pct"] = sum(execution) if all(x is not None for x in execution) else None
+    report["vm_rates"] = {key: measured_rate(current["vmstat"], old.get("vmstat", {}), key, elapsed)
+                          for key in sorted(current["vmstat"]) if key.startswith(("pg", "pswp", "oom"))}
+    report["scheduling"] = {key: value if key.startswith("procs_") else measured_rate(current["scheduling"], old.get("scheduling", {}), key, elapsed)
+                            for key, value in current["scheduling"].items()}
+    report["pressure_interval"] = {}
+    report["alerts"] = [a for a in report["alerts"] if "psi_avg10" not in a["metric"]]
+    for kind, records in current["pressure"].items():
+        report["pressure_interval"][kind] = {}
+        for scope, metrics in records.items():
+            if kind == "cpu" and scope == "full":
+                continue
+            rate = measured_rate(metrics, old.get("pressure", {}).get(kind, {}).get(scope, {}), "total", elapsed)
+            report["pressure_interval"][kind][scope] = rate / 10000 if rate is not None else None
+            value = metrics.get("avg10")
+            if value is not None and value >= psi_warning:
+                report["alerts"].append({"level": "critical" if value >= psi_critical else "warning", "metric": kind + "_psi_" + scope, "value": value})
+    groups = {"cpu": ("cpu_usage",), "memory": ("mem_used_pct", "swap_used_pct"),
+              "vmstat": ("swapin_rate", "swapout_rate"), "disks": ("read_iops", "write_iops", "read_Bps", "write_Bps"),
+              "interfaces": ("rx_rate", "tx_rate"), "load": ("load1", "load5", "load15")}
+    for group, keys in groups.items():
+        if not available[group] or (group in ("cpu", "vmstat", "disks", "interfaces") and not old.get("available", {}).get(group)):
+            for key in keys:
+                report[key] = None
+    for kind in ("cpu", "memory", "io"):
+        if not available["psi_" + kind]:
+            report[kind + "_pressure_some"] = None
+    report["health"] = "critical" if any(a["level"] == "critical" for a in report["alerts"]) else "warning" if report["alerts"] else "unknown" if report["missing"] or not previous or report["counter_resets"] or report["cpu_usage"] is None else "ok"
+    return report
+
+
+def display_value(value, suffix="", precision=2):
+    return "n/a" if value is None else f"{value:.{precision}f}{suffix}"
+
+
+def render(report, width, details, color):
+    lines = [f"PERF CHECK 2.0  {report['host']}", f"HEALTH {report['health'].upper()}  SAMPLE {report['elapsed_s']:.3f}s"]
+    for label, key in (("CPU", "cpu_usage"), ("Execution", "cpu_execution_pct"), ("Memory", "mem_used_pct"), ("Swap", "swap_used_pct"), ("CPU PSI", "cpu_pressure_some"), ("Memory PSI", "memory_pressure_some"), ("I/O PSI", "io_pressure_some")):
+        value = report[key]
+        bar = "" if value is None else " [" + "#" * min(24, max(0, int(value * .24))) + "." * (24 - min(24, max(0, int(value * .24)))) + "]"
+        lines.append(f"{label:14} {display_value(value, '%'):>9}{bar}")
+    for label, key in (("Disk read", "read_Bps"), ("Disk write", "write_Bps"), ("Network RX", "rx_rate"), ("Network TX", "tx_rate")):
+        lines.append(f"{label:14} {human_bytes(report[key], True) if report[key] is not None else 'n/a'}")
+    if details:
+        for name, value in report["cpu_breakdown"].items():
+            lines.append(f"CPU {name}: {display_value(value, '%')}")
+        for name, item in report["disks"].items():
+            lines.append(f"DISK {name} busy={item['busy_pct']:.2f}% queue={item['queue_depth']:.2f} read await={display_value(item['read_await_ms'], 'ms')} write await={display_value(item['write_await_ms'], 'ms')}")
+        for name, item in report["interfaces"].items():
+            lines.append(f"NET {name} RX {human_bytes(item['rx_bytes_rate'], True)} TX {human_bytes(item['tx_bytes_rate'], True)}")
+        for name, item in report["thermal"].items():
+            lines.append(f"THERMAL {item['type']} {item['celsius']:.1f} C")
+    lines.extend("MISSING " + key for key in report["missing"])
+    lines.extend("RESET " + key for key in report["counter_resets"])
+    lines.extend(f"{a['level'].upper()} {a['metric']}={a['value']}" for a in report["alerts"])
+    import textwrap
+    border = "+" + "-" * (width - 2) + "+"
+    rows = [part for line in lines for part in textwrap.wrap(''.join(c if c.isprintable() else '?' for c in line), width - 4) or ['']]
+    result = "\n".join([border] + ["| " + line.ljust(width - 4) + " |" for line in rows] + [border])
+    return "\033[38;5;115m" + result + "\033[0m" if color else result
+
+
 def parser_factory() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Linux performance and pressure monitor")
     parser.add_argument("-i", "--interval", type=float, default=0.0)
@@ -377,8 +506,8 @@ def parser_factory() -> argparse.ArgumentParser:
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--framed", action="store_true")
     parser.add_argument("--details", action="store_true")
-    parser.add_argument("--width", type=int, default=100)
-    parser.add_argument("--format", choices=("line", "framed", "json", "jsonl"), default="line")
+    parser.add_argument("--width", type=int, default=0)
+    parser.add_argument("--format", choices=("line", "framed", "json", "jsonl"), default="framed")
     parser.add_argument("--csv")
     parser.add_argument("--jsonl-file")
     parser.add_argument("--warning", type=float, default=80.0)
@@ -389,6 +518,12 @@ def parser_factory() -> argparse.ArgumentParser:
     parser.add_argument("--proc-root", type=Path, default=Path("/proc"))
     parser.add_argument("--sys-root", type=Path, default=Path("/sys"))
     parser.add_argument("--test", action="store_true")
+    parser.add_argument("--sample", type=float, default=1.0)
+    parser.add_argument("--psi-warning", type=float, default=10.0)
+    parser.add_argument("--psi-critical", type=float, default=30.0)
+    parser.add_argument("--no-color", action="store_true")
+    parser.add_argument("--history", type=int, default=60)
+    parser.add_argument("--version", action="version", version="perf-check 2.0")
     return parser
 
 
@@ -432,7 +567,8 @@ class PerformanceTests(unittest.TestCase):
             first = snapshot(config)
             report = build_report(first, None)
             self.assertFalse(report["baseline"])
-            self.assertEqual(report["cpu_usage"], 0)
+            self.assertIsNone(report["cpu_usage"])
+            self.assertEqual(report["health"], "unknown")
 
     def test_csv(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -460,8 +596,14 @@ def main() -> int:
         parser.error("thresholds must be finite")
     if not 0 <= args.warning < args.critical <= 100:
         parser.error("thresholds must satisfy 0 <= warning < critical <= 100")
-    if args.width < 60:
-        parser.error("--width must be at least 60")
+    if args.width and not 60 <= args.width <= 300:
+        parser.error("--width must be 60..300 or 0 for automatic")
+    if not math.isfinite(args.sample) or not 0.1 <= args.sample <= 3600:
+        parser.error("--sample must be 0.1..3600")
+    if not 0 <= args.psi_warning < args.psi_critical <= 100:
+        parser.error("invalid PSI thresholds")
+    if not 1 <= args.history <= 10000:
+        parser.error("--history must be 1..10000")
     if args.interval and args.interval < 0.1:
         args.interval = 0.1
     config = Config(args.proc_root, args.sys_root, args.include_loopback,
@@ -472,20 +614,29 @@ def main() -> int:
         stopped = True
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
-    previous = None
+    previous = snapshot(config)
+    deadline = time.monotonic() + (args.interval or args.sample)
+    while not stopped and time.monotonic() < deadline:
+        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+    history = deque(maxlen=args.history)
     iterations = 0
     output_format = "framed" if args.framed else args.format
+    if output_format == "json" and args.interval and not args.once and args.count != 1:
+        parser.error("use jsonl for repeated sampling")
     try:
         while not stopped:
             current = snapshot(config)
-            report = build_report(current, previous, args.warning, args.critical)
+            report = build_report(current, previous, args.warning, args.critical, args.psi_warning, args.psi_critical)
+            history.append(report["cpu_execution_pct"])
+            valid = [v for v in history if v is not None]
+            report["history"] = {"samples": len(valid), "cpu_execution_mean": statistics.mean(valid) if valid else None, "cpu_execution_peak": max(valid) if valid else None}
             if output_format in ("json", "jsonl"):
                 print(json.dumps(report, indent=2 if output_format == "json" else None,
                                  ensure_ascii=False, allow_nan=False), flush=True)
             elif output_format == "framed":
-                print(framed(report, args.width, args.details), flush=True)
+                print(render(report, args.width or min(300, max(60, shutil.get_terminal_size((100, 24)).columns)), args.details, sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ), flush=True)
             else:
-                print(line_format(report), flush=True)
+                print(" ".join([str(int(report["timestamp"])), report["host"], "cpu=" + display_value(report["cpu_usage"], "%"), "mem=" + display_value(report["mem_used_pct"], "%"), "health=" + report["health"]]), flush=True)
             if args.csv:
                 write_csv(args.csv, report)
             if args.jsonl_file:
